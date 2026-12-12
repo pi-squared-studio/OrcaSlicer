@@ -282,7 +282,8 @@ def _origin(frame):
                 if found is spec:
                     return ("folder", key, name)
     return None
-
+)CAPTURE"
+R"CAPTURE(
 # A pool's work belongs to the run that submitted it: each work item created from a thread of a run (submit creates
 # exactly one per task it accepts) gets a tag of that run, which counts it on the run, and the C++ wrapper of
 # _WorkItem.run runs the item inside that run. A future completed without its item running (cancelled, or failed by a
