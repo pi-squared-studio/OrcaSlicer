@@ -1083,6 +1083,44 @@ TEST_CASE("A printer's default bed type comes from that printer and not the sele
     CHECK(acme->get_default_bed_type(&bundle) == btPEI);
 }
 
+TEST_CASE("A printer uses its model's default bed type unless its preset names one", "[Preset][Bundle][Regression]")
+{
+    const auto [model_value, model_bed_type] = GENERATE(table<std::string, BedType>({
+        {R"("Textured PEI Plate")", btPTE},
+        {"4", btPTE},
+        {"null", btPEI},
+    }));
+    CAPTURE(model_value);
+
+    ScopedTemporaryDir dir;
+    const fs::path     machine = dir.path() / "Acme" / "machine";
+    fs::create_directories(machine);
+    std::ofstream((dir.path() / "Acme.json").string())
+        << R"({"version":"1.0.0","name":"Acme",)"
+        << R"("machine_model_list":[{"name":"Acme One","sub_path":"machine/model.json"}],"machine_list":[)"
+        << R"({"name":"Acme One 0.4 nozzle","sub_path":"machine/0.4.json"},)"
+        << R"({"name":"Acme One 0.6 nozzle","sub_path":"machine/0.6.json"}]})";
+    std::ofstream((machine / "model.json").string())
+        << R"({"type":"machine_model","name":"Acme One","nozzle_diameter":"0.4;0.6","default_bed_type":)" << model_value << "}";
+    std::ofstream((machine / "0.4.json").string())
+        << R"({"type":"machine","name":"Acme One 0.4 nozzle","from":"system","instantiation":"true",)"
+        << R"("printer_model":"Acme One","printer_variant":"0.4"})";
+    std::ofstream((machine / "0.6.json").string())
+        << R"({"type":"machine","name":"Acme One 0.6 nozzle","from":"system","instantiation":"true",)"
+        << R"("printer_model":"Acme One","printer_variant":"0.6","default_bed_type":"Engineering Plate"})";
+
+    PresetBundle bundle;
+    REQUIRE_NOTHROW(bundle.load_vendor_configs_from_json(dir.path().string(), "Acme", PresetBundle::LoadSystem,
+                                                         ForwardCompatibilitySubstitutionRule::EnableSilent));
+
+    Preset *model_default  = bundle.printers.find_preset("Acme One 0.4 nozzle");
+    Preset *preset_default = bundle.printers.find_preset("Acme One 0.6 nozzle");
+    REQUIRE(model_default != nullptr);
+    REQUIRE(preset_default != nullptr);
+    CHECK(model_default->get_default_bed_type(&bundle) == model_bed_type);
+    CHECK(preset_default->get_default_bed_type(&bundle) == btEP);
+}
+
 TEST_CASE("Selected printer uses its default or saved bed type", "[Preset][Bundle]")
 {
     PresetBundle bundle;
@@ -1666,7 +1704,7 @@ TEST_CASE("Repeated loads of a user preset directory produce the same presets", 
     CHECK(names_per_run[2] == names_per_run[0]);
 }
 
-TEST_CASE("An unreadable user preset is counted and removed while the rest still load", "[Preset][Bundle]")
+TEST_CASE("An unreadable user preset is counted and preserved while the rest still load", "[Preset][Bundle]")
 {
     ScopedTemporaryDir   temp_dir;
     RenameTestCollection coll;
@@ -1676,7 +1714,10 @@ TEST_CASE("An unreadable user preset is counted and removed while the rest still
         write_preset_with_inherits(coll.default_preset().config, dir / ("Good " + std::to_string(i) + ".json"),
                                    "Good " + std::to_string(i), std::string());
     fs::create_directories(dir);
-    std::ofstream((dir / "Broken.json").string()) << "{not-json";
+    const fs::path broken_json = dir / "Broken.json";
+    const fs::path broken_info = dir / "Broken.info";
+    std::ofstream(broken_json.string(), std::ios::binary) << "{not-json";
+    std::ofstream(broken_info.string(), std::ios::binary) << "sync_info = update\n";
 
     PresetsConfigSubstitutions substitutions;
     coll.load_presets(temp_dir.path().string(), PRESET_PRINT_NAME, substitutions,
@@ -1684,7 +1725,12 @@ TEST_CASE("An unreadable user preset is counted and removed while the rest still
 
     CHECK(coll.error_count() == 1);
     CHECK(coll.find_preset("Broken") == nullptr);
-    CHECK_FALSE(fs::exists(dir / "Broken.json"));
+    auto read_bytes = [](const fs::path &path) {
+        std::ifstream in(path.string(), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    CHECK(read_bytes(broken_json) == "{not-json");
+    CHECK(read_bytes(broken_info) == "sync_info = update\n");
     for (int i = 0; i < 20; ++ i)
         CHECK(coll.find_preset("Good " + std::to_string(i)) != nullptr);
 }
@@ -9437,7 +9483,7 @@ TEST_CASE("Without the instance lock a user preset loads but its file is not wri
 
 #ifndef _WIN32
 // File permissions stop reading only on POSIX.
-TEST_CASE("A user preset that cannot be read under the instance lock is counted and removed", "[Preset][Bundle][InstanceLock]")
+TEST_CASE("A user preset that cannot be read under the instance lock is counted and preserved", "[Preset][Bundle][InstanceLock]")
 {
     if (::geteuid() == 0)
         SKIP("file permissions do not stop root");
@@ -9457,13 +9503,13 @@ TEST_CASE("A user preset that cannot be read under the instance lock is counted 
 
     CHECK(coll.error_count() == 1);
     CHECK(coll.find_preset("Unreadable") == nullptr);
-    CHECK_FALSE(fs::exists(file));
+    CHECK(fs::exists(file));
 }
 #endif
 
 #ifndef _WIN32
 // Creating a symlink needs no privilege only on POSIX.
-TEST_CASE("A user preset that is a symlink to itself is counted and removed while the rest still load", "[Preset][Bundle][InstanceLock]")
+TEST_CASE("A user preset that is a symlink to itself is counted and preserved while the rest still load", "[Preset][Bundle][InstanceLock]")
 {
     ScopedTemporaryDir   temp_dir;
     ScopedDataDir        data_dir_scope(temp_dir.path());
@@ -9486,7 +9532,7 @@ TEST_CASE("A user preset that is a symlink to itself is counted and removed whil
     CHECK(coll.find_preset("Good B") != nullptr);
     CHECK(coll.find_preset("Loop") == nullptr);
     boost::system::error_code ec;
-    CHECK(fs::symlink_status(loop, ec).type() == fs::file_not_found);
+    CHECK(fs::symlink_status(loop, ec).type() == fs::symlink_file);
 }
 #endif
 
